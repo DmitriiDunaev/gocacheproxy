@@ -56,6 +56,11 @@ const (
 	// on-disk index format depends on this being exactly 32.
 	hashSize = 32
 
+	// mtimeInterval matches cmd/go. Trim deletes entries whose mtime is older
+	// than 5 days and treats mtime as the last use, so a get has to refresh it
+	// or a concurrent go command removes an object this process is still linking.
+	mtimeInterval = time.Hour
+
 	// dropEnv is the environment variable used as the default for -drop.
 	dropEnv = "GOCACHEPROXY_DROP"
 
@@ -323,7 +328,9 @@ func (p *proxy) lookup(actionID []byte) (*entry, bool) {
 		return nil, false
 	}
 
-	data, err := os.ReadFile(filepath.Join(p.cacheDir, idHex[:cacheSubdirLen], idHex+"-a"))
+	actPath := filepath.Join(p.cacheDir, idHex[:cacheSubdirLen], idHex+"-a")
+
+	data, err := os.ReadFile(actPath)
 	if err != nil {
 		return nil, false
 	}
@@ -349,6 +356,9 @@ func (p *proxy) lookup(actionID []byte) (*entry, bool) {
 	if err != nil {
 		return nil, false
 	}
+
+	touchIfStale(actPath)
+	touchIfStale(diskPath)
 
 	return &entry{
 		outputID: outID,
@@ -399,12 +409,30 @@ func (p *proxy) shouldDrop(body []byte) bool {
 	return false
 }
 
+// touchIfStale bumps mtime when it is older than mtimeInterval. A failed stamp
+// is ignored: it must not turn a cache hit into an error, matching markUsed.
+func touchIfStale(path string) {
+	info, err := os.Stat(path)
+	if err != nil {
+		return
+	}
+
+	if time.Since(info.ModTime()) < mtimeInterval {
+		return
+	}
+
+	now := time.Now()
+	_ = os.Chtimes(path, now, now)
+}
+
 // writeObject writes a cache object, skipping the write when an identical one is
 // already present (cache objects are content-addressed, so equal size means
 // equal content).
 func writeObject(path string, body []byte) error {
 	info, err := os.Stat(path)
 	if err == nil && info.Size() == int64(len(body)) {
+		touchIfStale(path)
+
 		return nil
 	}
 

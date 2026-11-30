@@ -119,6 +119,73 @@ func TestProxy(t *testing.T) {
 	assertDrop(t, resps[5], tmpDir, bootOut, bootBody)
 }
 
+func TestGetRefreshesStaleMtime(t *testing.T) {
+	t.Parallel()
+
+	cacheDir := t.TempDir()
+	tmpDir := t.TempDir()
+	actID := bytes.Repeat([]byte{0xAB}, 32)
+	outID := bytes.Repeat([]byte{0xCD}, 32)
+	writeCacheEntry(t, cacheDir, actID, outID, []byte("stale-object"))
+
+	actPath, outPath := entryPaths(cacheDir, actID, outID)
+	setMtime(t, time.Now().Add(-6*24*time.Hour), actPath, outPath)
+
+	input := buildInput(t, []any{
+		request{ID: 1, Command: cmdGet, ActionID: actID},
+		request{ID: 2, Command: cmdClose},
+	})
+	runProxy(t, cacheDir, tmpDir, input, 2)
+
+	assertMtimeRecent(t, actPath)
+	assertMtimeRecent(t, outPath)
+}
+
+func TestGetKeepsRecentMtime(t *testing.T) {
+	t.Parallel()
+
+	cacheDir := t.TempDir()
+	tmpDir := t.TempDir()
+	actID := bytes.Repeat([]byte{0x21}, 32)
+	outID := bytes.Repeat([]byte{0x43}, 32)
+	writeCacheEntry(t, cacheDir, actID, outID, []byte("fresh-object"))
+
+	actPath, outPath := entryPaths(cacheDir, actID, outID)
+	recent := time.Now().Add(-30 * time.Minute).Truncate(time.Second)
+	setMtime(t, recent, actPath, outPath)
+
+	input := buildInput(t, []any{
+		request{ID: 1, Command: cmdGet, ActionID: actID},
+		request{ID: 2, Command: cmdClose},
+	})
+	runProxy(t, cacheDir, tmpDir, input, 2)
+
+	assertMtimeKept(t, recent, actPath, outPath)
+}
+
+func TestPutSameSizeRefreshesStaleMtime(t *testing.T) {
+	t.Parallel()
+
+	cacheDir := t.TempDir()
+	tmpDir := t.TempDir()
+	actID := bytes.Repeat([]byte{0x31}, 32)
+	outID := bytes.Repeat([]byte{0x32}, 32)
+	body := []byte("same-size-object")
+	writeCacheEntry(t, cacheDir, actID, outID, body)
+
+	_, outPath := entryPaths(cacheDir, actID, outID)
+	setMtime(t, time.Now().Add(-6*24*time.Hour), outPath)
+
+	input := buildInput(t, []any{
+		request{ID: 1, Command: cmdPut, ActionID: actID, OutputID: outID, BodySize: int64(len(body))},
+		body,
+		request{ID: 2, Command: cmdClose},
+	})
+	runProxy(t, cacheDir, tmpDir, input, 2)
+
+	assertMtimeRecent(t, outPath)
+}
+
 func TestParseMarkers(t *testing.T) {
 	t.Parallel()
 
@@ -187,6 +254,54 @@ func assertGetHit(t *testing.T, r response, outID, body []byte, cacheDir string)
 
 	if r.DiskPath != want {
 		t.Fatalf("get hit: diskPath %q want %q", r.DiskPath, want)
+	}
+}
+
+func entryPaths(cacheDir string, actID, outID []byte) (string, string) {
+	actHex := hex.EncodeToString(actID)
+	outHex := hex.EncodeToString(outID)
+
+	return filepath.Join(cacheDir, actHex[:2], actHex+"-a"),
+		filepath.Join(cacheDir, outHex[:2], outHex+"-d")
+}
+
+func setMtime(t *testing.T, when time.Time, paths ...string) {
+	t.Helper()
+
+	for _, path := range paths {
+		err := os.Chtimes(path, when, when)
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func assertMtimeRecent(t *testing.T, path string) {
+	t.Helper()
+
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if time.Since(info.ModTime()) > time.Minute {
+		t.Fatalf("%s mtime %s was not refreshed", path, info.ModTime())
+	}
+}
+
+func assertMtimeKept(t *testing.T, want time.Time, paths ...string) {
+	t.Helper()
+
+	for _, path := range paths {
+		info, err := os.Stat(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		delta := info.ModTime().Sub(want)
+		if delta < -time.Second || delta > time.Second {
+			t.Fatalf("%s mtime %s, want %s", path, info.ModTime(), want)
+		}
 	}
 }
 
